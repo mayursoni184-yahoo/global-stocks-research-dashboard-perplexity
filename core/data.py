@@ -26,29 +26,62 @@ def completed(d, market):
     closes=pd.to_datetime(sched["close"],utc=True)
     valid=ix[(closes<=now).to_numpy()]
     return d.loc[d.index.isin(valid)].copy(), sched
-@st.cache_data(ttl=21600, show_spinner=False)
-def cap(ticker, market):
-    info=yf.Ticker(ticker).get_info()
-    if not info: raise ValueError("No fundamentals returned")
+
+def _positive(value):
+    try:
+        number=float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) and number>0 else None
+
+def _fast(ticker_obj, key):
+    try:
+        return ticker_obj.fast_info[key]
+    except Exception:
+        return None
+
+def _snapshot(ticker):
+    t=yf.Ticker(ticker)
+    try:
+        info=t.get_info() or {}
+    except Exception as info_error:
+        info={}
+        info_failure=f"{type(info_error).__name__}: {info_error}"
+    else:
+        info_failure=None
     kind=info.get("quoteType")
     if kind and kind!="EQUITY": raise ValueError(f"Unsupported instrument type: {kind}")
-    raw=info.get("marketCap")
-    if raw is None or not np.isfinite(float(raw)) or float(raw)<=0:
-        raise ValueError("Market cap unavailable")
-    raw=float(raw); quote=info.get("currency")
+    quote=info.get("currency") or _fast(t,"currency")
+    raw=_positive(info.get("marketCap"))
+    source="Provider info marketCap"
+    if raw is None:
+        raw=_positive(_fast(t,"market_cap"))
+        source="Provider fast_info market_cap fallback"
+    if raw is None:
+        price=_positive(_fast(t,"last_price")); shares=_positive(_fast(t,"shares"))
+        if price is not None and shares is not None:
+            raw=price*shares
+            source="Estimated fast_info last_price x shares fallback"
+    if raw is None:
+        detail=f"; info request failed: {info_failure}" if info_failure else ""
+        raise ValueError("Market cap unavailable from info and fast_info"+detail)
+    return raw, quote, source, info, t
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def cap(ticker, market):
+    raw, quote, source, info, t = _snapshot(ticker)
     expected=MARKETS[market]["currency"]
     if quote==expected:
-        return raw, f"Provider marketCap; quote currency {quote}; current snapshot"
+        return raw, f"{source}; quote currency {quote}; current snapshot"
     if market=="UK" and quote in ("GBp","GBX"):
-        # Quote unit does NOT establish the unit of the provider's marketCap.
-        price=info.get("currentPrice") or info.get("regularMarketPrice")
-        shares=info.get("sharesOutstanding")
+        price=info.get("currentPrice") or info.get("regularMarketPrice") or _fast(t,"last_price")
+        shares=info.get("sharesOutstanding") or _fast(t,"shares")
         if not price or not shares: raise ValueError("GBp quote: need price and shares to validate market-cap scale")
         estimate=float(price)/100*float(shares)
         if estimate<=0: raise ValueError("Invalid shares/price for GBP validation")
         if abs(raw/estimate-1)<0.2:
-            return raw,"GBP marketCap scale validated against GBp price × shares / 100 (20% tolerance)"
+            return raw,f"{source}; GBP scale validated against GBp price x shares / 100 (20% tolerance)"
         if abs((raw/100)/estimate-1)<0.2:
-            return raw/100,"Provider marketCap pence scale validated against shares; converted to GBP"
-        raise ValueError("Ambiguous marketCap scale: disagrees with GBp price × shares / 100")
+            return raw/100,f"{source}; pence scale validated against shares; converted to GBP"
+        raise ValueError("Ambiguous marketCap scale: disagrees with GBp price x shares / 100")
     raise ValueError(f"Unsupported or missing quote currency {quote!r}; no automatic FX conversion")
