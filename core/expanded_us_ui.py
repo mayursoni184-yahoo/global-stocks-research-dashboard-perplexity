@@ -1,5 +1,7 @@
 from io import StringIO
 import json
+import os
+import tempfile
 import time
 import pandas as pd
 import streamlit as st
@@ -8,6 +10,10 @@ from core.data import cap, history, calendar_sessions
 from core.historical import indicators, records, calculate_historical_study_summary
 KEY="expanded_us_v1"
 THRESHOLD=1_000_000_000
+AUTOSAVE_PATH=os.path.join(tempfile.gettempdir(),"expanded_us_autosave_v1.json")
+AUTOSAVE_EVERY=25
+RATE_WAITS=[60,120,240,480,600]
+RATE_MARKERS=["ratelimit","too many requests","rate limit","429"]
 
 def encode_frame(frame):
     return json.loads(frame.to_json(orient="table",date_format="iso",index=False))
@@ -46,62 +52,100 @@ def import_state(text):
         if not set(signals.ticker).issubset(set(tickers)): raise ValueError("Signal/processed ticker mismatch")
     return dict(u=u,diag=diag,signals=signals,source_report=obj["source_report"],created_utc=obj["created_utc"])
 
-def scan_remaining(state, pause, progress):
+def autosave(state, path=None):
+    # Local server-disk copy: survives a browser refresh, NOT an app restart/redeploy/sleep.
+    path=path or AUTOSAVE_PATH
+    try:
+        tmp=path+".tmp"
+        with open(tmp,"w",encoding="utf-8") as f: f.write(export_state(state))
+        os.replace(tmp,path)
+        return True
+    except Exception:
+        return False
+
+def is_rate_limit(message):
+    text=str(message).lower()
+    return any(x in text for x in RATE_MARKERS)
+
+def scan_remaining(state, pause, progress, auto_wait=True, sleep=time.sleep, save=autosave):
     done={r["ticker"] for r in state["diag"]}
     todo=state["u"].loc[~state["u"].ticker.isin(done)].sort_values("ticker")
     stopped=False
-    # One session cut-off and one calendar for the full run, not per IPO date.
     now=pd.Timestamp.now(tz="UTC")
     schedule=None
     valid_dates=None
     run_start=time.monotonic()
     started_count=len(state["diag"])
+    current_pause=float(pause)
+    since_save=0
+    state["rate_limit_waits"]=state.get("rate_limit_waits",0)
     for _,stock in todo.iterrows():
-        row=dict(ticker=stock.ticker,name=stock["name"],group=stock.group,checked_utc=pd.Timestamp.now(tz="UTC").isoformat())
-        progress(len(state["diag"]),len(state["u"]),f"Market-cap check: {stock.ticker}")
-        try:
-            value,note=cap(stock.ticker,"US")
-            row.update(market_cap=value,currency="USD",cap_note=note)
-            if value<=THRESHOLD:
-                row.update(status="Below/equal USD1bn",signals=0)
-            else:
-                progress(len(state["diag"]),len(state["u"]),f"Historical analysis: {stock.ticker}")
-                data=history(stock.ticker)
-                if schedule is None:
-                    lower=f"{now.year-8}-01-01"
-                    upper=str((now+pd.Timedelta(days=14)).date())
-                    schedule=calendar_sessions("US",lower,upper)
-                    ix=pd.DatetimeIndex(schedule.index).tz_localize(None).normalize()
-                    closes=pd.to_datetime(schedule["close"],utc=True)
-                    valid_dates=ix[(closes<=now).to_numpy()]
-                if data.index.min()<pd.Timestamp(schedule.index.min()).tz_localize(None).normalize():
-                    raise ValueError("History predates the common calendar range; update expanded scanner bounds")
-                data=data.loc[data.index.isin(valid_dates)].copy()
-                if len(data)<200: raise ValueError(f"Insufficient completed daily rows: {len(data)}")
-                data=indicators(data,schedule)
-                r=records(data,stock,value)
-                if not r.empty: state["signals"]=pd.concat([state["signals"],r],ignore_index=True)
-                row.update(status="Signals found" if len(r) else "No matching signal",signals=len(r),daily_rows=len(data))
-        except Exception as e:
-            row.update(status="Error",signals=0,reason=f"{type(e).__name__}: {e}")
-        state["diag"].append(row)
+        attempt=0
+        while True:
+            row=dict(ticker=stock.ticker,name=stock["name"],group=stock.group,checked_utc=pd.Timestamp.now(tz="UTC").isoformat())
+            progress(len(state["diag"]),len(state["u"]),f"Market-cap check: {stock.ticker}")
+            new_signals=None
+            try:
+                value,note=cap(stock.ticker,"US")
+                row.update(market_cap=value,currency="USD",cap_note=note)
+                if value<=THRESHOLD:
+                    row.update(status="Below/equal USD1bn",signals=0)
+                else:
+                    progress(len(state["diag"]),len(state["u"]),f"Historical analysis: {stock.ticker}")
+                    data=history(stock.ticker)
+                    if schedule is None:
+                        lower=f"{now.year-8}-01-01"
+                        upper=str((now+pd.Timedelta(days=14)).date())
+                        schedule=calendar_sessions("US",lower,upper)
+                        ix=pd.DatetimeIndex(schedule.index).tz_localize(None).normalize()
+                        closes=pd.to_datetime(schedule["close"],utc=True)
+                        valid_dates=ix[(closes<=now).to_numpy()]
+                    if data.index.min()<pd.Timestamp(schedule.index.min()).tz_localize(None).normalize():
+                        raise ValueError("History predates the common calendar range; update expanded scanner bounds")
+                    data=data.loc[data.index.isin(valid_dates)].copy()
+                    if len(data)<200: raise ValueError(f"Insufficient completed daily rows: {len(data)}")
+                    data=indicators(data,schedule)
+                    r=records(data,stock,value)
+                    if not r.empty: new_signals=r
+                    row.update(status="Signals found" if len(r) else "No matching signal",signals=len(r),daily_rows=len(data))
+            except Exception as e:
+                row.update(status="Error",signals=0,reason=f"{type(e).__name__}: {e}")
+            if row["status"]=="Error" and is_rate_limit(row.get("reason","")):
+                # A throttled attempt is NOT recorded, so this stock is retried, not lost as an error.
+                if not auto_wait or attempt>=len(RATE_WAITS):
+                    stopped=True
+                    break
+                wait=RATE_WAITS[attempt]; attempt+=1
+                state["rate_limit_waits"]+=1
+                current_pause=min(5.0,current_pause+1.0)
+                save(state)
+                for left in range(wait,0,-1):
+                    progress(len(state["diag"]),len(state["u"]),f"Rate limited at {stock.ticker}. Waiting {left}s (wait {attempt}/{len(RATE_WAITS)}); pause now {current_pause:.1f}s")
+                    sleep(1)
+                continue
+            if new_signals is not None:
+                state["signals"]=pd.concat([state["signals"],new_signals],ignore_index=True)
+            state["diag"].append(row)
+            break
+        if stopped: break
+        since_save+=1
+        if since_save>=AUTOSAVE_EVERY:
+            save(state); since_save=0
         elapsed=time.monotonic()-run_start
         scanned=len(state["diag"])-started_count
         remaining=len(state["u"])-len(state["diag"])
-        estimate=elapsed/scanned*remaining/60 if scanned>=10 else None
         suffix=f" | Elapsed {elapsed/60:.1f} min"
-        if estimate is not None: suffix+=f" | Rough remaining {estimate:.0f} min (current pace; may change)"
+        if scanned>=10: suffix+=f" | Rough remaining {elapsed/scanned*remaining/60:.0f} min at current pace (waits excluded from the estimate basis only if none occurred)"
         progress(len(state["diag"]),len(state["u"]),stock.ticker+suffix)
-        if row["status"]=="Error" and any(x in row.get("reason","").lower() for x in ["ratelimit","too many requests","rate limit","429"]):
-            stopped=True;break
-        if pause>0: time.sleep(pause)
+        if current_pause>0: sleep(current_pause)
+    save(state)
     state["last_run_elapsed_seconds"]=time.monotonic()-run_start
     return stopped
 
 
 def render_expanded():
     st.title("Expanded US — All Nasdaq + Dow")
-    st.caption("Expanded-US speed update v3 — reduced pause and shared session calendar; no manual merging.")
+    st.caption("Expanded-US v4 — automatic rate-limit waiting and periodic local auto-save.")
     st.info("Current USD market cap strictly greater than $1 billion. Existing US/UK pages and historical engine are unchanged.")
     st.warning("Current listings/current market caps introduce selection and survivorship bias. Directory classification is heuristic; inspect excluded instruments in the audit.")
     with st.expander("Universe source options / audit"):
@@ -126,7 +170,18 @@ def render_expanded():
                         dow_source=dsource,loaded_utc=stamp,raw_directory_rows=len(audit),nasdaq_candidates=len(n),combined_unique=len(u))
             st.session_state[KEY]=dict(u=u,diag=[],signals=pd.DataFrame(),source_report=report,created_utc=stamp)
             st.session_state[KEY+"_audit"]=audit
+            if os.path.exists(AUTOSAVE_PATH):
+                try: os.remove(AUTOSAVE_PATH)
+                except OSError: pass
         except Exception as e: st.error(f"Universe load failed: {type(e).__name__}: {e}")
+    if st.session_state.get(KEY) is None and os.path.exists(AUTOSAVE_PATH):
+        saved_at=pd.Timestamp(os.path.getmtime(AUTOSAVE_PATH),unit="s",tz="UTC")
+        st.info(f"An auto-saved study from {saved_at:%Y-%m-%d %H:%M} UTC is on the server. It survives a browser refresh but not an app restart or redeploy.")
+        if st.button("Restore auto-saved progress",key="ex_restore_auto"):
+            try:
+                with open(AUTOSAVE_PATH,encoding="utf-8") as f: st.session_state[KEY]=import_state(f.read())
+                st.rerun()
+            except Exception as e: st.error(f"Auto-save restore failed: {e}")
     with st.expander("Optional recovery — restore a previous checkpoint"):
         checkpoint=st.file_uploader("Your expanded-US JSON checkpoint",type=["json"],key="ex_restore")
         if st.button("Restore checkpoint",key="ex_restore_go"):
@@ -148,21 +203,22 @@ def render_expanded():
             st.dataframe(audit,hide_index=True)
             st.download_button("Download inclusion/exclusion audit",audit.to_csv(index=False),"nasdaq_security_audit.csv",key="ex_a_dl")
     with st.expander("Advanced scan controls"):
-        pause=st.selectbox("Pause per stock (seconds)",[0.25,0.5,1.0,2.0,3.0,5.0],index=0,key="ex_pause_v3")
-        st.caption("Default 0.25s is a reduced delay, not a provider-approved request rate. If throttled, wait, then choose a longer pause before retrying.")
+        pause=st.selectbox("Starting pause per stock (seconds)",[0.5,1.0,2.0,3.0,5.0],index=2,key="ex_pause_v4")
+        auto_wait=st.checkbox("Wait and retry automatically when Yahoo rate-limits (up to ~25 minutes per stock)",value=True,key="ex_autowait")
+        st.caption("After each rate-limit wait the pause grows by 1 second (maximum 5). These are conservative guesses, not provider-approved limits.")
         if st.button("Requeue failed stocks only",key="ex_requeue"):
             failed={r["ticker"] for r in state["diag"] if r["status"]=="Error"}
             state["diag"]=[r for r in state["diag"] if r["ticker"] not in failed]
             st.info(f"Requeued {len(failed)} errors. Click Run / Continue Full Study to retry them.")
-    st.caption("Candidate count is BEFORE market-cap filtering. All candidates still require a cap lookup. Cached provider results may speed later runs, but this does not implement durable automatic market-cap pre-screening.")
-    st.caption("One click processes all remaining candidates automatically. Keep this tab open. It may take a long time; the $1bn filter still requires market-cap lookups. Saved results from earlier batches are reused.")
+    st.caption("Candidate count is BEFORE market-cap filtering. All candidates still require a cap lookup.")
+    st.caption("One click processes all remaining candidates. Keep this tab open: a closed tab or sleeping app stops the run. Progress is auto-saved on the server every 25 stocks and at each rate-limit wait.")
     if st.button("Run / Continue Full Study",type="primary",key="ex_run_full"):
         bar=st.progress(len(state["diag"])/len(state["u"]));msg=st.empty()
         def progress(done,total,ticker):
-            bar.progress(done/total);msg.write(f"Attempted {done:,} / {total:,} — {ticker}")
-        stopped=scan_remaining(state,pause,progress)
+            bar.progress(min(1.0,done/total));msg.write(f"Attempted {done:,} / {total:,} — {ticker}")
+        stopped=scan_remaining(state,pause,progress,auto_wait=auto_wait)
         bar.empty();msg.empty()
-        if stopped: st.warning("Provider rate limit detected. Progress is retained in this session. Wait, then click Run / Continue Full Study for untouched stocks; requeue errors separately when ready.")
+        if stopped: st.warning("Yahoo kept rate-limiting after the automatic waits (or auto-wait is off). The throttled stock was not recorded as an error, so it will be retried. Progress is kept; wait longer, then click Run / Continue Full Study.")
     diag=pd.DataFrame(state["diag"]);signals=state["signals"]
     attempted=len(diag);errors=int((diag.status=="Error").sum()) if attempted else 0
     c1,c2,c3=st.columns(3)
@@ -170,7 +226,7 @@ def render_expanded():
     if attempted:
         eligible=int(diag["status"].isin(["Signals found","No matching signal"]).sum())
         below=int((diag["status"]=="Below/equal USD1bn").sum())
-        st.caption(f"Successfully analysed above $1bn: {eligible:,} | At/below $1bn: {below:,} | Errors: {errors:,}. Signal records may contain many dates per stock.")
+        st.caption(f"Successfully analysed above $1bn: {eligible:,} | At/below $1bn: {below:,} | Errors: {errors:,} | Rate-limit waits so far: {state.get('rate_limit_waits',0)}. Signal records may contain many dates per stock.")
     if attempted<len(state["u"]) or errors: st.warning("Partial / incomplete coverage: remaining candidates or errors exist. Tables combine all successfully evaluated stocks so far.")
     else: st.success("All candidates attempted without recorded errors. Market-cap and other eligibility exclusions still apply.")
     if not signals.empty:
@@ -191,6 +247,6 @@ def render_expanded():
     st.subheader("Every-stock diagnostics")
     st.dataframe(diag,hide_index=True)
     st.download_button("Download combined diagnostics",diag.to_csv(index=False),"expanded_us_diagnostics.csv",key="ex_d_dl")
-    with st.expander("Optional backup — not required to view or combine results"):
-        st.write("No downloads or manual merging are required for analysis. A checkpoint is only a recovery backup: progress is in session memory, not durable server storage. A restart/browser reload can lose unsaved work. No background job or automatic durable save is implemented. Mixed-time batches retain earlier observations; start fresh for a new research snapshot.")
+    with st.expander("Backup you control — download a checkpoint"):
+        st.write("The server auto-save is temporary: an app restart, redeploy or sleep deletes it. Download a checkpoint yourself for a durable copy.")
         st.download_button("Download checkpoint backup",export_state(state),"expanded_us_checkpoint.json",mime="application/json",key="ex_checkpoint_dl")
