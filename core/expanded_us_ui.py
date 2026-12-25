@@ -8,6 +8,7 @@ import streamlit as st
 from core.expanded_us_universe import get_directory, parse_directory, get_dow, combine, universe_hash, URL
 from core.data import cap, history, calendar_sessions
 from core.historical import indicators, records, calculate_historical_study_summary
+from core.marketcap_bulk import decide, summarise, fetch_yahoo_bulk, fetch_nasdaq_api_bulk, parse_csv_bulk, BAND
 KEY="expanded_us_v1"
 THRESHOLD=1_000_000_000
 AUTOSAVE_PATH=os.path.join(tempfile.gettempdir(),"expanded_us_autosave_v1.json")
@@ -30,7 +31,7 @@ def export_state(state):
     return json.dumps(dict(version=KEY,threshold=THRESHOLD,
         universe=encode_frame(state["u"]),source_report=state["source_report"],
         universe_hash=universe_hash(state["u"]),diagnostics=state["diag"],
-        signals=encode_frame(state["signals"]),created_utc=state["created_utc"]),allow_nan=False)
+        signals=encode_frame(state["signals"]),created_utc=state["created_utc"],bulk=state.get("bulk")),allow_nan=False)
 
 def import_state(text):
     obj=json.loads(text)
@@ -50,7 +51,9 @@ def import_state(text):
         required.update("min_ret_"+h for h in ["30d","60d","90d","6m","12m"])
         if not required.issubset(signals.columns): raise ValueError("Checkpoint signal columns missing")
         if not set(signals.ticker).issubset(set(tickers)): raise ValueError("Signal/processed ticker mismatch")
-    return dict(u=u,diag=diag,signals=signals,source_report=obj["source_report"],created_utc=obj["created_utc"])
+    bulk=obj.get("bulk")
+    if bulk is not None and not (isinstance(bulk,dict) and isinstance(bulk.get("caps"),dict)): raise ValueError("Invalid bulk market-cap table")
+    return dict(u=u,diag=diag,signals=signals,source_report=obj["source_report"],created_utc=obj["created_utc"],bulk=bulk)
 
 def autosave(state, path=None):
     # Local server-disk copy: survives a browser refresh, NOT an app restart/redeploy/sleep.
@@ -85,13 +88,22 @@ def scan_remaining(state, pause, progress, auto_wait=True, sleep=time.sleep, sav
             row=dict(ticker=stock.ticker,name=stock["name"],group=stock.group,checked_utc=pd.Timestamp.now(tz="UTC").isoformat())
             progress(len(state["diag"]),len(state["u"]),f"Market-cap check: {stock.ticker}")
             new_signals=None
+            requested=False
+            bulk=state.get("bulk")
+            verdict,bulk_value=decide(stock.ticker,stock.group,bulk,THRESHOLD)
             try:
-                value,note=cap(stock.ticker,"US")
+                if verdict=="lookup":
+                    requested=True
+                    value,note=cap(stock.ticker,"US")
+                else:
+                    value=bulk_value
+                    note=f"Bulk list ({bulk['source']}, {str(bulk['fetched_utc'])[:10]})"+("" if value is not None else "; not in list")
                 row.update(market_cap=value,currency="USD",cap_note=note)
-                if value<=THRESHOLD:
+                if verdict=="below" or (value is not None and value<=THRESHOLD):
                     row.update(status="Below/equal USD1bn",signals=0)
                 else:
                     progress(len(state["diag"]),len(state["u"]),f"Historical analysis: {stock.ticker}")
+                    requested=True
                     data=history(stock.ticker)
                     if schedule is None:
                         lower=f"{now.year-8}-01-01"
@@ -137,7 +149,7 @@ def scan_remaining(state, pause, progress, auto_wait=True, sleep=time.sleep, sav
         suffix=f" | Elapsed {elapsed/60:.1f} min"
         if scanned>=10: suffix+=f" | Rough remaining {elapsed/scanned*remaining/60:.0f} min at current pace (waits excluded from the estimate basis only if none occurred)"
         progress(len(state["diag"]),len(state["u"]),stock.ticker+suffix)
-        if current_pause>0: sleep(current_pause)
+        if current_pause>0 and requested: sleep(current_pause)
     save(state)
     state["last_run_elapsed_seconds"]=time.monotonic()-run_start
     return stopped
@@ -145,7 +157,7 @@ def scan_remaining(state, pause, progress, auto_wait=True, sleep=time.sleep, sav
 
 def render_expanded():
     st.title("Expanded US — All Nasdaq + Dow")
-    st.caption("Expanded-US v4 — automatic rate-limit waiting and periodic local auto-save.")
+    st.caption("Expanded-US v5 — bulk market-cap pre-screen, automatic rate-limit waiting and local auto-save.")
     st.info("Current USD market cap strictly greater than $1 billion. Existing US/UK pages and historical engine are unchanged.")
     st.warning("Current listings/current market caps introduce selection and survivorship bias. Directory classification is heuristic; inspect excluded instruments in the audit.")
     with st.expander("Universe source options / audit"):
@@ -203,6 +215,29 @@ def render_expanded():
             st.dataframe(audit,hide_index=True)
             st.download_button("Download inclusion/exclusion audit",audit.to_csv(index=False),"nasdaq_security_audit.csv",key="ex_a_dl")
     with st.expander("Advanced scan controls"):
+        st.markdown("**Market-cap pre-screen (recommended)**")
+        st.caption("Gets market caps for many stocks at once, so stocks clearly outside the $1bn rule need no individual request. Stocks within 10% of $1bn, Dow stocks and any stock missing from the list are still checked individually.")
+        b1,b2=st.columns(2)
+        if b1.button("Pre-screen from Yahoo screener",key="ex_bulk_yahoo"):
+            try:
+                with st.spinner("Fetching bulk market caps..."): state["bulk"]=fetch_yahoo_bulk()
+            except Exception as e: st.error(f"Yahoo pre-screen failed: {type(e).__name__}: {e}")
+        if b2.button("Pre-screen from Nasdaq.com",key="ex_bulk_nasdaq"):
+            try:
+                with st.spinner("Fetching bulk market caps..."): state["bulk"]=fetch_nasdaq_api_bulk()
+            except Exception as e: st.error(f"Nasdaq.com pre-screen failed: {type(e).__name__}: {e}")
+        csv_file=st.file_uploader("Or upload the Nasdaq.com screener CSV (nasdaq.com/market-activity/stocks/screener, Download CSV)",type=["csv"],key="ex_bulk_csv")
+        if csv_file is not None and st.button("Use uploaded CSV",key="ex_bulk_csv_go"):
+            try: state["bulk"]=parse_csv_bulk(csv_file.getvalue().decode("utf-8-sig"))
+            except Exception as e: st.error(f"CSV pre-screen failed: {e}")
+        bulk=state.get("bulk")
+        if bulk:
+            pending=state["u"].loc[~state["u"].ticker.isin({r["ticker"] for r in state["diag"]})]
+            c=summarise(pending,bulk,THRESHOLD)
+            st.success(f"Pre-screen active: {bulk['source']} ({len(bulk['caps']):,} stocks, fetched {str(bulk['fetched_utc'])[:16]} UTC). Remaining {len(pending):,} candidates: {c['eligible']:,} treated as above $1bn, {c['below']:,} excluded without a request, {c['lookup']:,} still need an individual market-cap check.")
+            if not bulk["complete"]: st.warning("The list may be incomplete, so absent stocks are checked individually.")
+            if st.button("Clear pre-screen",key="ex_bulk_clear"): state.pop("bulk",None)
+        else: st.info("No pre-screen loaded: every candidate needs an individual market-cap request (slow and rate-limit prone).")
         pause=st.selectbox("Starting pause per stock (seconds)",[0.5,1.0,2.0,3.0,5.0],index=2,key="ex_pause_v4")
         auto_wait=st.checkbox("Wait and retry automatically when Yahoo rate-limits (up to ~25 minutes per stock)",value=True,key="ex_autowait")
         st.caption("After each rate-limit wait the pause grows by 1 second (maximum 5). These are conservative guesses, not provider-approved limits.")
@@ -210,7 +245,7 @@ def render_expanded():
             failed={r["ticker"] for r in state["diag"] if r["status"]=="Error"}
             state["diag"]=[r for r in state["diag"] if r["ticker"] not in failed]
             st.info(f"Requeued {len(failed)} errors. Click Run / Continue Full Study to retry them.")
-    st.caption("Candidate count is BEFORE market-cap filtering. All candidates still require a cap lookup.")
+    st.caption("Candidate count is BEFORE market-cap filtering. With a pre-screen loaded, most stocks are filtered without individual requests; otherwise every candidate needs a cap lookup.")
     st.caption("One click processes all remaining candidates. Keep this tab open: a closed tab or sleeping app stops the run. Progress is auto-saved on the server every 25 stocks and at each rate-limit wait.")
     if st.button("Run / Continue Full Study",type="primary",key="ex_run_full"):
         bar=st.progress(len(state["diag"])/len(state["u"]));msg=st.empty()
