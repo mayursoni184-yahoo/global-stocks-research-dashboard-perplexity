@@ -1,6 +1,8 @@
 from io import StringIO
+import gzip
 import json
 import os
+from pathlib import Path
 import tempfile
 import time
 import pandas as pd
@@ -13,6 +15,7 @@ KEY="expanded_us_v1"
 THRESHOLD=1_000_000_000
 AUTOSAVE_PATH=os.path.join(tempfile.gettempdir(),"expanded_us_autosave_v1.json")
 AUTOSAVE_EVERY=25
+SNAPSHOT_PATH=Path(__file__).resolve().parent.parent/"data"/"expanded_us_snapshot.json.gz"
 RATE_WAITS=[60,120,240,480,600]
 RATE_MARKERS=["ratelimit","too many requests","rate limit","429"]
 
@@ -65,6 +68,16 @@ def autosave(state, path=None):
         return True
     except Exception:
         return False
+
+def load_snapshot(path=None):
+    path=path or SNAPSHOT_PATH
+    with gzip.open(path,"rt",encoding="utf-8") as f: return import_state(f.read())
+
+def snapshot_is_preferred(snapshot_path=None, autosave_path=None):
+    snapshot_path=snapshot_path or SNAPSHOT_PATH; autosave_path=autosave_path or AUTOSAVE_PATH
+    if not os.path.exists(snapshot_path): return False
+    if os.path.exists(autosave_path) and os.path.getmtime(autosave_path)>os.path.getmtime(snapshot_path): return False
+    return True
 
 def is_rate_limit(message):
     text=str(message).lower()
@@ -157,7 +170,7 @@ def scan_remaining(state, pause, progress, auto_wait=True, sleep=time.sleep, sav
 
 def render_expanded():
     st.title("Expanded US — All Nasdaq + Dow")
-    st.caption("Expanded-US v5 — bulk market-cap pre-screen, automatic rate-limit waiting and local auto-save.")
+    st.caption("Expanded-US v6 — opens with the prebuilt nightly snapshot when available; bulk market-cap pre-screen, automatic rate-limit waiting and local auto-save.")
     st.info("Current USD market cap strictly greater than $1 billion. Existing US/UK pages and historical engine are unchanged.")
     st.warning("Current listings/current market caps introduce selection and survivorship bias. Directory classification is heuristic; inspect excluded instruments in the audit.")
     with st.expander("Universe source options / audit"):
@@ -186,6 +199,10 @@ def render_expanded():
                 try: os.remove(AUTOSAVE_PATH)
                 except OSError: pass
         except Exception as e: st.error(f"Universe load failed: {type(e).__name__}: {e}")
+    if st.session_state.get(KEY) is None and snapshot_is_preferred():
+        try:
+            st.session_state[KEY]=load_snapshot(); st.session_state[KEY+"_snapshot"]=True
+        except Exception as e: st.error(f"Prebuilt snapshot could not be loaded: {type(e).__name__}: {e}")
     if st.session_state.get(KEY) is None and os.path.exists(AUTOSAVE_PATH):
         saved_at=pd.Timestamp(os.path.getmtime(AUTOSAVE_PATH),unit="s",tz="UTC")
         st.info(f"An auto-saved study from {saved_at:%Y-%m-%d %H:%M} UTC is on the server. It survives a browser refresh but not an app restart or redeploy.")
@@ -206,6 +223,10 @@ def render_expanded():
     state=st.session_state.get(KEY)
     if state is None:
         st.info("Click Load expanded universe, then Run / Continue Full Study.");return
+    if st.session_state.get(KEY+"_snapshot"):
+        checked=[r.get("checked_utc") for r in state["diag"] if r.get("checked_utc")]
+        built=max(checked)[:16].replace("T"," ") if checked else str(state["created_utc"])[:16]
+        st.success(f"Showing the prebuilt nightly snapshot (last stock checked {built} UTC). Nothing needs to run. Use Start fresh only if you want your own new run.")
     st.write(f"Loaded candidate universe: {len(state['u']):,} unique tickers.")
     with st.expander("Loaded source report and full candidate list"):
         st.json(state["source_report"]);st.dataframe(state["u"],hide_index=True)
@@ -238,7 +259,7 @@ def render_expanded():
             if not bulk["complete"]: st.warning("The list may be incomplete, so absent stocks are checked individually.")
             if st.button("Clear pre-screen",key="ex_bulk_clear"): state.pop("bulk",None)
         else: st.info("No pre-screen loaded: every candidate needs an individual market-cap request (slow and rate-limit prone).")
-        pause=st.selectbox("Starting pause per stock (seconds)",[0.5,1.0,2.0,3.0,5.0],index=2,key="ex_pause_v4")
+        pause=st.selectbox("Starting pause per stock (seconds)",[0.5,1.0,2.0,3.0,5.0],index=0,key="ex_pause_v4")
         auto_wait=st.checkbox("Wait and retry automatically when Yahoo rate-limits (up to ~25 minutes per stock)",value=True,key="ex_autowait")
         st.caption("After each rate-limit wait the pause grows by 1 second (maximum 5). These are conservative guesses, not provider-approved limits.")
         if st.button("Requeue failed stocks only",key="ex_requeue"):
